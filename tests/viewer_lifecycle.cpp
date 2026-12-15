@@ -233,6 +233,100 @@ void TestPageDown()
   drain({{MPV_EVENT_END_FILE, 0, 0, &failed}});
   Check(player.index == 3 && !player.pageDownPending, "failed image releases pending PageDown");
 }
+// Хост сохраняет запросы, чтобы тест мог менять порядок их завершения.
+std::vector<void *> requests;
+int refused = 0, cancelled = 0, closed = 0;
+
+// Имитирует лимит открытий и выдаёт уникальные номера принятых заданий.
+int64_t TestOpen(const char *, const char *, mtn_vfs_open_cb, void *user)
+{
+  if (refused) { --refused; return -3; }
+  requests.push_back(user);
+  return static_cast<int64_t>(requests.size());
+}
+
+// Создаёт вкладку с удалёнными файлами без окна и настоящего декодера.
+Player *RemoteTab(const std::string &prefix)
+{
+  auto player = std::make_unique<Player>();
+  int id = player->id = g_nextPlayerId++;
+  player->mpv = reinterpret_cast<mpv_handle *>(1);
+  for (int i = 0; i < 8; ++i)
+    player->files.push_back({prefix + std::to_string(i) + ".jpg", L"x.jpg", L""});
+  g_players[id] = std::move(player);
+  return FindPlayer(id);
+}
+
+// Проверяет гонки, лимит VFS и работу таймера с имитацией времени.
+void TestRemote(MtnHostApi &host)
+{
+  host.vfs_open = TestOpen;
+  host.vfs_size = [](int64_t) -> int64_t { return 100; };
+  host.vfs_close = [](int64_t) -> int64_t { ++closed; return 0; };
+  host.vfs_cancel = [](int64_t) -> int64_t { ++cancelled; return 0; };
+  {
+    Use use(RemoteTab("zip:///a.zip!/"));
+    Show(0);
+    Show(4);
+    Show(0);
+    Check(requests.size() == 3 && cancelled == 2, "only current files requested");
+    OnVfsOpen(requests.at(0), 4, 0);
+    OnVfsOpen(requests.at(1), 0, 20);
+    Check(g->waiting && g->cache.at(g->files[0].uri).job == 3 && closed == 1,
+          "stale cancellation preserves new job and stale success closes its handle");
+    OnVfsOpen(requests.at(2), 0, 21);
+    Check(!g->waiting && g->loading, "matching callback starts mpv");
+    g->loading = g->awaitingImage = false;
+    PumpCache(g->prefetchAt - 1);
+    Check(requests.size() == 3, "prefetch waits for idle interval");
+    PumpCache(g->prefetchAt);
+    PumpCache(g->prefetchAt);
+    Check(requests.size() == 4, "only one neighbor opens at a time");
+    OnVfsOpen(requests.at(3), 0, 22);
+    refused = 1;
+    Show(2);
+    Check(g->waiting && g->retryAt && closed == 2, "limit evicts a neighbor");
+    PumpCache(g->retryAt - 1);
+    Check(requests.size() == 4, "no immediate retry on slot exhaustion");
+    PumpCache(g->retryAt);
+    Check(requests.size() == 5, "current file retried");
+    OnVfsOpen(requests.at(4), 0, 23);
+    CheckLoading(g->started + kWaitMs);
+    Check(g->timedOut && !g->awaitingImage, "missing mpv frame releases navigation");
+  }
+  g_players.clear();
+  requests.clear();
+  cancelled = closed = 0;
+  {
+    Use first(RemoteTab("7z:///a.7z!/"));
+    Show(0);
+    Show(4);
+    Show(7);
+    {
+      Use second(RemoteTab("7z:///b.rar!/"));
+      Show(0);
+      Check(requests.size() == 1 && !cancelled, "one 7z extraction across tabs");
+      FinishClose(g);
+    }
+    OnVfsOpen(requests.at(0), 0, 24);
+    PumpCache(GetTickCount64());
+    Check(requests.size() == 2 && g->cache.at(g->files[7].uri).job == 2,
+          "latest selection wins after abandoned extraction");
+    Show(3);
+    g->pageDownPending = true;
+    CheckLoading(g->started + kWaitMs);
+    Check(g->index == 4 && !g->pageDownPending, "VFS timeout releases pending PageDown");
+    // После таймаута разрешён новый запрос, даже если предыдущий не отвечает.
+    PumpCache(g->started + kWaitMs);
+    Check(requests.size() == 3 && g_archiveRequest == requests.at(2), "timeout allows new selection");
+    OnVfsOpen(requests.at(1), 0, 25);
+    Check(g_archiveRequest == requests.at(2), "old completion cannot release new 7z job");
+    FinishClose(g);
+    OnVfsOpen(requests.at(2), 0, 26);
+    Check(!cancelled && closed == 3 && !g_archiveRequest && g_players.empty(),
+          "late 7z callbacks close handles without unsafe cancellation");
+  }
+}
 } // namespace
 
 // Запускает сценарии отмены до окончания загрузки, включая повторный вход.
@@ -258,9 +352,10 @@ int main()
   TestHostClose();
   TestMouseActivation();
   TestPageDown();
+  TestRemote(host);
   UnregisterClassW(kViewClass, g_module);
   g_host = nullptr;
   if (failures) return 1;
-  std::puts("PASS: viewer lifecycle, VFS cleanup, mouse activation and PageDown");
+  std::puts("PASS: viewer lifecycle, mouse activation, PageDown, VFS races, retry and 7z queue");
   return 0;
 }

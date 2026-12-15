@@ -144,6 +144,9 @@ struct Player {
   std::mutex cacheLock;                     // mpv's threads look files up (StreamOpen)
   std::map<std::string, CacheItem> cache;   // by URI
   int cacheNextId = 1;
+  std::vector<int> neighbors; // Ближайшие индексы для фонового чтения.
+  ULONGLONG started = 0, retryAt = 0, prefetchAt = 0;
+  bool timedOut = false; // Поздний результат всё ещё можно показать.
 };
 
 std::map<int, std::unique_ptr<Player>> g_players;
@@ -490,8 +493,10 @@ void BuildFileList(const FileEntry &e)
 //
 // The open files form a cache around the current one: the next g_cacheNext
 // and the previous g_cachePrev remote files are opened ahead / kept open, see
-// UpdateCache. The host allows a plugin 16 open files in all.
+// PumpCache. The host allows a plugin 16 open files in all.
 
+// Ожидание первого кадра и задержка фонового чтения в миллисекундах.
+constexpr ULONGLONG kWaitMs = 30000, kPrefetchMs = 200;
 constexpr const char *kStreamProtocol = "mtnvfs";
 
 bool g_permissionTold = false;
@@ -856,7 +861,8 @@ void UpdateInfo()
     _snprintf_s(b, _countof(b), _TRUNCATE, "%s[%d/%d]  ", cur ? "* " : "", g->index + 1, (int)g->files.size()); st += b;
     if (marked) { _snprintf_s(b, _countof(b), _TRUNCATE, "Selected %d  ", marked); st += b; }
   }
-  if (g->waiting || g->loading) st += "Loading...  ";
+  if (g->timedOut) st += "Timeout  ";
+  else if (g->waiting || g->loading) st += "Loading...  ";
   else if (g->vpDW > 0) {
     bool swap = ((g->vpRotate - g->userRotate) % 180) != 0;
     _snprintf_s(b, _countof(b), _TRUNCATE, "%lldx%lld  ", (long long)(swap ? g->vpDH : g->vpDW), (long long)(swap ? g->vpDW : g->vpDH));
@@ -891,7 +897,9 @@ void LoadCurrent()
     if (it == g->cache.end() || !it->second.data) return;
     target = std::string(kStreamProtocol) + "://" + std::to_string(it->second.id) + "." + ExtOf(e.name);
   }
-  g->waiting = false;
+  g->waiting = g->timedOut = false;
+  g->started = GetTickCount64();
+  g->prefetchAt = g->started + kPrefetchMs;
   g->loading = true;
   g->loaded = false; g->eof = false; g->isImage = false;
   g->vpDW = g->vpDH = g->vpRotate = 0;
@@ -919,27 +927,67 @@ void LoadCurrent()
 void OnVfsOpen(void *user, int64_t status, int64_t handle);
 void ContinuePageDown();
 
-struct VfsRequest { std::string uri; int player; };
+// Ответ принадлежит конкретной записи кэша, даже если URI открыли повторно.
+struct VfsRequest { std::string uri; int player, id; ULONGLONG started; };
 
-// Asks the host to open a remote file unless it is open or being opened.
-// False when the host refuses: no permission, 16 files open already.
-bool Fetch(const std::string &uri)
+// 7z.dll обслуживает все вкладки под одной блокировкой. Состояние меняет только поток UI.
+VfsRequest *g_archiveRequest = nullptr;
+
+// Для встроенного ZIP и SFTP действуют обычные правила отмены хоста.
+bool IsSevenZip(const std::string &uri)
 {
-  if (!g_host->vfs_open) return false;
-  {
-    std::lock_guard<std::mutex> lock(g->cacheLock);
-    if (g->cache.count(uri)) return true;
-    g->cache[uri].id = g->cacheNextId++;
+  return _strnicmp(uri.c_str(), "7z://", 5) == 0;
+}
+
+// При исчерпании лимита отдаём один соседний файл, в том числе из скрытой вкладки.
+void FreeCacheSlot()
+{
+  Block released;
+  for (auto &entry : g_players) {
+    Player &p = *entry.second;
+    std::lock_guard<std::mutex> lock(p.cacheLock);
+    for (auto it = p.cache.begin(); it != p.cache.end(); ++it) {
+      if (!it->second.data || it->second.data.use_count() > 1) continue;
+      if (p.index >= 0 && p.files[p.index].uri == it->first) continue;
+      released = std::move(it->second.data);
+      p.cache.erase(it);
+      return; // Дескриптор закрывается после освобождения мьютекса.
+    }
   }
-  VfsRequest *req = new VfsRequest{ uri, g->id };
-  int64_t job = g_host->vfs_open(kPluginId, uri.c_str(), OnVfsOpen, req);
-  std::lock_guard<std::mutex> lock(g->cacheLock);
-  if (job > 0) {   // the callback follows, never from inside the call
-    g->cache[uri].job = job;
+}
+
+// Открывает один файл. При занятом распаковщике или лимите хоста повторим на таймере.
+bool Fetch(const std::string &uri, bool current, ULONGLONG now)
+{
+  bool archive = IsSevenZip(uri);
+  if (archive && g_archiveRequest) {
+    // Потерянный callback не должен навсегда остановить все вкладки.
+    if (!current || now < g_archiveRequest->started + kWaitMs) return true;
+    Trace(L"mediaview: 7z timeout tab=%d id=%d", g_archiveRequest->player, g_archiveRequest->id);
+  }
+  int id = g->cacheNextId++;
+  auto *req = new VfsRequest{uri, g->id, id, now};
+  // По ABI callback всегда приходит позже, в потоке UI.
+  int64_t job = g_host->vfs_open ? g_host->vfs_open(kPluginId, uri.c_str(), OnVfsOpen, req) : -1;
+  Trace(L"mediaview: VFS open tab=%d id=%d current=%d job=%lld", g->id, id, current, job);
+  if (job > 0) {
+    if (archive) g_archiveRequest = req;
+    std::lock_guard<std::mutex> lock(g->cacheLock);
+    g->cache[uri] = {id, {}, job};
     return true;
   }
   delete req;
-  g->cache.erase(uri);
+  if (job == -3 && current && !g->timedOut) {
+    FreeCacheSlot();
+    g->retryAt = now + 250;
+    return true;
+  }
+  g->prefetchAt = 0;
+  if (current && g->index >= 0) {
+    g->waiting = g->awaitingImage = false;
+    UpdateInfo();
+    ContinuePageDown();
+  }
   if (job == -2 && !g_permissionTold && g_host->show_message) {
     g_permissionTold = true;
     g_host->show_message("Media viewer: to open files inside archives allow \"vfs.read\" in Options - Plugins - Permissions.", 1);
@@ -947,96 +995,131 @@ bool Fetch(const std::string &uri)
   return false;
 }
 
-// Keeps the cache around the current file: the remote files among the next
-// g_cacheNext and the previous g_cachePrev are opened ahead, the rest is let
-// go (an opening still under way is cancelled). The nearest come first and
-// forward before backward; once the nearer files fill g_cacheMaxBytes, the
-// farther ones are neither kept nor opened.
-void UpdateCache()
+// Запускает только актуальный запрос. Соседи загружаются по одному после первого кадра.
+void PumpCache(ULONGLONG now)
 {
-  std::vector<std::string> want;
-  auto add = [&](int i) {
-    if (i >= 0 && i < (int)g->files.size() && !g->files[i].local()) want.push_back(g->files[i].uri);
+  if (g->closing || g->index < 0 || now < g->retryAt) return;
+  if (g->waiting) {
+    const auto &uri = g->files[g->index].uri;
+    {
+      std::lock_guard<std::mutex> lock(g->cacheLock);
+      if (g->cache.count(uri)) return;
+    }
+    Fetch(uri, true, now);
+    return;
+  }
+  if (!g->prefetchAt || now < g->prefetchAt || g->loading || g->awaitingImage) return;
+  // Текущий файл другой вкладки тоже важнее фонового чтения.
+  for (auto &entry : g_players)
+    if (entry.second->waiting && !entry.second->timedOut && !entry.second->closing &&
+        entry.second->view && IsWindowVisible(entry.second->view)) return;
+  int64_t total = 0;
+  std::string next;
+  std::vector<Block> released;
+  {
+    std::lock_guard<std::mutex> lock(g->cacheLock);
+    auto current = g->cache.find(g->files[g->index].uri);
+    if (current != g->cache.end() && current->second.data) total = current->second.data->size;
+    // Размер известен только после открытия. Дальние файлы уступают место ближним.
+    for (int i : g->neighbors) {
+      const auto &uri = g->files[i].uri;
+      auto it = g->cache.find(uri);
+      if (it == g->cache.end()) {
+        if (next.empty() && total < g_cacheMaxBytes) next = uri;
+      } else if (it->second.job) return;
+      else if (total >= g_cacheMaxBytes) {
+        released.push_back(std::move(it->second.data));
+        g->cache.erase(it);
+      } else {
+        total += it->second.data->size;
+      }
+    }
+  }
+  released.clear(); // vfs_close может обращаться к хосту, вызываем его вне cacheLock.
+  if (next.empty()) g->prefetchAt = 0;
+  else Fetch(next, false, now);
+}
+
+// Освобождает дальние файлы до открытия текущего. Устаревший 7z-запрос завершается сам.
+void TrimCache()
+{
+  g->neighbors.clear();
+  auto add = [](int i) {
+    if (i >= 0 && i < (int)g->files.size() && !g->files[i].local()) g->neighbors.push_back(i);
   };
-  add(g->index);
   for (int d = 1; d <= std::max(g_cacheNext, g_cachePrev); ++d) {
     if (d <= g_cacheNext) add(g->index + d);
     if (d <= g_cachePrev) add(g->index - d);
   }
-  std::vector<std::string> fetch;
   std::vector<int64_t> cancel;
+  std::vector<Block> released;
   {
     std::lock_guard<std::mutex> lock(g->cacheLock);
     for (auto it = g->cache.begin(); it != g->cache.end();) {
-      if (std::find(want.begin(), want.end(), it->first) != want.end()) { ++it; continue; }
-      if (!it->second.data && it->second.job > 0) cancel.push_back(it->second.job);
-      it = g->cache.erase(it);
-    }
-    int64_t total = 0;
-    for (size_t i = 0; i < want.size(); ++i) {
-      auto it = g->cache.find(want[i]);
-      if (i > 0 && total >= g_cacheMaxBytes) {
-        if (it != g->cache.end() && it->second.data) g->cache.erase(it);
+      auto wanted = [&](int i) { return g->files[i].uri == it->first; };
+      if (wanted(g->index) || std::any_of(g->neighbors.begin(), g->neighbors.end(), wanted)) {
+        ++it;
         continue;
       }
-      if (it == g->cache.end()) fetch.push_back(want[i]);
-      else if (it->second.data) total += it->second.data->size;
+      if (it->second.job && !IsSevenZip(it->first)) cancel.push_back(it->second.job);
+      released.push_back(std::move(it->second.data));
+      it = g->cache.erase(it);
     }
   }
-  // Their callbacks still come, with "cancelled", and find nothing to fill.
-  if (g_host->vfs_cancel) for (int64_t job : cancel) g_host->vfs_cancel(job);
-  for (const std::string &uri : fetch) if (!Fetch(uri)) break;
+  if (g_host->vfs_cancel) for (auto job : cancel) g_host->vfs_cancel(job);
 }
 
+// Принимает только ответ на текущее поколение запроса. Поздний дескриптор закроет Block.
 void OnVfsOpen(void *user, int64_t status, int64_t handle)
 {
-  VfsRequest *req = static_cast<VfsRequest *>(user);
-  std::string uri = req->uri;
-  Player *player = FindPlayer(req->player);
-  delete req;
+  std::unique_ptr<VfsRequest> req(static_cast<VfsRequest *>(user));
+  if (g_archiveRequest == req.get()) g_archiveRequest = nullptr;
   if (!g_host) return;
-  // Ours from here on: closed with the last reference.
+  Trace(L"mediaview: VFS done tab=%d id=%d status=%lld ms=%llu", req->player, req->id,
+        status, GetTickCount64() - req->started);
   Block file;
   if (status == 0) file = std::make_shared<RemoteFile>(handle, g_host->vfs_size(handle));
-  if (!player) return;   // the tab is closed
+  Player *player = FindPlayer(req->player);
+  if (!player || player->closing) return;
   Use use(player);
-  bool current = g->index >= 0 && g->index < (int)g->files.size() && g->files[g->index].uri == uri;
-  if (!file) {
-    { std::lock_guard<std::mutex> lock(g->cacheLock); g->cache.erase(uri); }
-    if (current && g->waiting) {
-      g->waiting = false;
-      g->awaitingImage = false;
-      if (status != 4 && g_host->show_message)   // 4 = cancelled, the user knows
-        g_host->show_message(("Media viewer: " + WideToUtf8(g->name) + ": cannot read the file (status " +
-                              std::to_string(status) + ")").c_str(), 1);
-      UpdateInfo();
-      ContinuePageDown();
-    }
-    return;
-  }
   {
     std::lock_guard<std::mutex> lock(g->cacheLock);
-    auto it = g->cache.find(uri);
-    if (it == g->cache.end()) return;   // paged away meanwhile
-    it->second.data = file;
-    it->second.job = 0;
+    auto it = g->cache.find(req->uri);
+    if (it == g->cache.end() || it->second.id != req->id) return;
+    if (file) {
+      it->second.data = file;
+      it->second.job = 0;
+    } else g->cache.erase(it);
   }
-  if (current && g->waiting) LoadCurrent();
-  UpdateCache();
+  if (!g->waiting || g->index < 0 || g->files[g->index].uri != req->uri) {
+    if (!file) g->prefetchAt = 0; // Не повторяем сбой соседа на каждом тике.
+    return;
+  }
+  if (file) LoadCurrent();
+  else {
+    g->waiting = g->awaitingImage = g->timedOut = false;
+    g->prefetchAt = 0;
+    UpdateInfo();
+    if (status != 4 && g_host->show_message)
+      g_host->show_message(("Media viewer: " + WideToUtf8(g->name) + ": cannot read the file (status " +
+                            std::to_string(status) + ")").c_str(), 1);
+  }
   ContinuePageDown();
 }
 
-// Makes the file at index the current one: plays it at once when mpv can open
-// it (a local file, one open in the cache), else when the host has opened it.
+// Переключает просмотр и заменяет очередь соседей, не запуская их заранее.
 void Show(int index)
 {
   g->index = index;
   const FileEntry &e = g->files[index];
   g->name = e.name;
-  g->waiting = false;
-  g->pageDownPending = false;   // Явный переход к другому файлу отменяет отложенный PageDown.
+  g->waiting = g->loading = g->timedOut = false;
+  g->pageDownPending = false;
   g->imageEntry = 0;
   g->awaitingImage = InList(kImageExts, ExtOf(e.name));
+  g->retryAt = g->prefetchAt = 0;
+  g->started = GetTickCount64();
+  TrimCache();
   bool ready = e.local();
   if (!ready) {
     std::lock_guard<std::mutex> lock(g->cacheLock);
@@ -1044,10 +1127,13 @@ void Show(int index)
     ready = it != g->cache.end() && it->second.data;
   }
   if (ready) LoadCurrent();
-  else if (Fetch(e.uri)) { g->waiting = true; UpdateInfo(); }
-  else g->awaitingImage = false;
-  UpdateCache();
+  else {
+    g->waiting = true;
+    UpdateInfo();
+    PumpCache(g->started);
+  }
 }
+
 
 // Shows the file at index; the panel cursor follows when the tab closes.
 bool GoTo(int index)
@@ -1189,7 +1275,11 @@ void DrainEvents()
         break;
       case MPV_EVENT_PLAYBACK_RESTART:
         // При стандартных настройках mpv к этому событию первый кадр уже выведен.
-        if (g->imageEntry && g->playingEntry == g->imageEntry) g->awaitingImage = false;
+        if (g->imageEntry && g->playingEntry == g->imageEntry) {
+          Trace(L"mediaview: mpv frame tab=%d ms=%llu", g->id, GetTickCount64() - g->started);
+          g->awaitingImage = g->timedOut = false;
+          g->prefetchAt = GetTickCount64() + kPrefetchMs;
+        }
         break;
       case MPV_EVENT_VIDEO_RECONFIG:
         SubclassMpvChild();
@@ -1442,10 +1532,26 @@ int64_t OnKey(void *user, const char *rawKey)
   return 1;
 }
 
+// Снимает блокировку PageDown, даже если VFS или mpv не прислали ответ.
+void CheckLoading(ULONGLONG now)
+{
+  if (!g->timedOut && g->awaitingImage && now >= g->started + kWaitMs) {
+    Trace(L"mediaview: timeout tab=%d phase=%s", g->id, g->waiting ? L"VFS" : L"mpv");
+    g->timedOut = true;
+    g->awaitingImage = false;
+    g->prefetchAt = 0;
+    ContinuePageDown();
+    return;
+  }
+  PumpCache(now);
+}
+
+// Таймер поверхности работает только у видимой вкладки.
 void OnTick(void *user)
 {
   Use use(static_cast<Player *>(user));
   if (!g->surface || g->closing) return;
+  CheckLoading(GetTickCount64());
   UpdateInfo();
 }
 
@@ -1481,9 +1587,9 @@ void FinishClose(Player *player)
     PanelSync *sync = new PanelSync{ player->cursorUri, player->marks };
     if (g_host->post_to_main(kPluginId, SyncPanel, sync) != 0) delete sync;
   }
-  // Openings still under way would hold the host's file slots until they finish.
+  // Запущенную распаковку 7z оставляем до ответа, как при перелистывании.
   if (g_host && g_host->vfs_cancel)
-    for (auto &it : player->cache) if (!it.second.data && it.second.job > 0) g_host->vfs_cancel(it.second.job);
+    for (auto &it : player->cache) if (!IsSevenZip(it.first) && it.second.job > 0) g_host->vfs_cancel(it.second.job);
   g_players.erase(player->id);
 }
 
@@ -1544,7 +1650,7 @@ int64_t OnDocument(void *, const char *uri, const char *, char *, int64_t)
   // A remote file needs the host's leave to be read: ask before a tab opens.
   // The host answers panel_list only while the panels are on screen, and the
   // tab of the surface replaces them: take the list first.
-  bool ok = e.local() || Fetch(e.uri);
+  bool ok = e.local() || Fetch(e.uri, true, GetTickCount64());
   if (ok) { BuildFileList(e); ok = OpenSurface(e.name); }
   if (!ok) { g_players.erase(player->id); return 0; }
   Show(g->index);
@@ -1654,6 +1760,7 @@ MTN_EXPORT void mtn_plugin_shutdown(void)
     if (g->view) DestroyWindow(g->view);
     DestroyMpv();
   }
+  g_archiveRequest = nullptr;
   g_players.clear();
   if (g_classRegistered) { UnregisterClassW(kViewClass, g_module); g_classRegistered = false; }
   if (g_mpv.Loaded()) { g_mpv.Unload(); timeEndPeriod(1); }
